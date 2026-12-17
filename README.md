@@ -243,8 +243,8 @@ Requirements: Docker Desktop (WSL 2 on Windows), [uv](https://docs.astral.sh/uv/
 Docker and 15 GB of disk.
 
 ```powershell
-git clone <repository-url>
-cd <repository>
+git clone https://github.com/ranaabdulrehmannoon/Predictive-Maintenance-Failure-Prevention-System.git
+cd Predictive-Maintenance-Failure-Prevention-System
 uv sync                                         # Python tools (datasets, training, tests)
 uv run predmaint-data download ai4i nasa_cmapss # verified downloads into datasets/raw
 uv run predmaint-pipeline prepare all           # processed, leakage-checked datasets
