@@ -371,9 +371,4 @@ docs/               architecture, API, datasets, ML methodology, models, MLOps,
 datasets/, ml/artifacts/, reports/   data, models and generated reports (git-ignored)
 ```
 
-## License and data attribution
 
-The code in this repository is the author's portfolio project. AI4I 2020 is
-© its authors under CC BY 4.0 (Matzka, 2020); C-MAPSS is NASA public data
-(Saxena et al., 2008). n8n is used under its Sustainable Use License
-(self-hosted, internal use).
