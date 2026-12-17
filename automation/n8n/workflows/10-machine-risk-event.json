@@ -1,0 +1,1062 @@
+{
+  "id": "pmMachineEvent01",
+  "name": "PredMaint - Machine risk event",
+  "active": true,
+  "nodes": [
+    {
+      "id": "32d40f26-2f72-5756-9ad3-38f64e47328c",
+      "name": "Receive machine event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "predmaint/machine-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "ff3a1325-9138-58c8-afb2-f31a35dbf1bd"
+    },
+    {
+      "id": "765a296f-1c28-57ea-b591-f1b9799f34cc",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Accept only requests signed by the PredMaint API: HMAC-SHA256 over\n// \"<timestamp>.<raw body>\" with the shared secret, sent at most 5 minutes ago.\nconst crypto = require('crypto');\nconst secret = $env.PREDMAINT_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst reject = (status, error) => [{ json: { valid: false, status, error } }];\n\nif (secret.length < 32) return reject(500, 'PREDMAINT_WEBHOOK_SECRET is not configured');\nconst timestamp = String(headers['x-predmaint-timestamp'] || '');\nconst signature = String(headers['x-predmaint-signature'] || '');\nif (!/^\\d{9,12}$/.test(timestamp) || !signature.startsWith('v1=')) {\n  return reject(401, 'missing or malformed signature headers');\n}\nif (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {\n  return reject(401, 'timestamp outside the 5 minute window (possible replay)');\n}\nlet raw;\ntry {\n  raw = await this.helpers.getBinaryDataBuffer(0, 'data');\n} catch (error) {\n  return reject(400, 'request body is missing');\n}\nconst expected = Buffer.from(\n  'v1=' + crypto.createHmac('sha256', secret).update(timestamp + '.').update(raw).digest('hex'),\n);\nconst given = Buffer.from(signature);\nif (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {\n  return reject(401, 'invalid signature');\n}\nlet body = {};\nif (raw.length) {\n  try {\n    body = JSON.parse(raw.toString('utf8'));\n  } catch (error) {\n    return reject(400, 'body is not valid JSON');\n  }\n}\nreturn [{ json: { valid: true, body, delivery_id: headers['x-predmaint-delivery'] || null } }];\n"
+      }
+    },
+    {
+      "id": "d64b46bc-413a-5b15-a8e2-4ae550f50ad1",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b016a784-b7f1-5f01-8bf3-75345b3d9257",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "85ca5593-8b2d-5698-9841-a5354ff923b7",
+      "name": "Validate payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        220
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Check the event against the predmaint.machine_event.v1 schema before acting on it.\nconst body = $input.first().json.body || {};\nconst event = body.event || {};\nconst machine = body.machine || {};\nconst errors = [];\nconst positiveInt = (value) => Number.isInteger(value) && value > 0;\nconst TYPES = [\n  'health_changed', 'risk_threshold_crossed', 'risk_cleared', 'anomaly_detected',\n  'anomaly_cleared', 'critical_failure_predicted', 'sensor_limit_exceeded', 'sensor_limit_cleared',\n];\nif (body.schema !== 'predmaint.machine_event.v1') errors.push('schema must be predmaint.machine_event.v1');\nif (!positiveInt(event.id)) errors.push('event.id must be a positive integer');\nif (!TYPES.includes(event.type)) errors.push(`event.type '${event.type}' is not known`);\nif (!['info', 'warning', 'critical'].includes(event.severity)) errors.push('event.severity is invalid');\nif (typeof event.payload !== 'object' || event.payload === null || Array.isArray(event.payload)) {\n  errors.push('event.payload must be an object');\n}\nif (event.health_assessment_id != null && !positiveInt(event.health_assessment_id)) {\n  errors.push('event.health_assessment_id must be a positive integer or null');\n}\nif (!positiveInt(machine.id)) errors.push('machine.id must be a positive integer');\nif (typeof machine.asset_tag !== 'string' || !machine.asset_tag) errors.push('machine.asset_tag is required');\nif (errors.length) return [{ json: { valid: false, status: 422, error: errors.join('; ') } }];\nreturn [{ json: { valid: true, event, machine, delivery_id: body.delivery_id, attempt: body.attempt } }];\n"
+      }
+    },
+    {
+      "id": "0d6c74da-e700-5939-84c6-6e0e96ddaf9f",
+      "name": "Payload valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "123a62f1-5148-5c0e-b45e-dd7db196c489",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "b8e7f99e-89c7-5cc0-a480-7523007a160d",
+      "name": "Reject request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        460
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      }
+    },
+    {
+      "id": "3b4bec3b-19e3-5990-8951-7fd939756682",
+      "name": "Load policy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        140
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/policy",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "074fe68b-c87b-54fb-a668-bb1c253a985e",
+      "name": "Load machine context",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        140
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/machines/{{ $('Validate payload').first().json.machine.id }}/context?event_id={{ $('Validate payload').first().json.event.id }}{{ $('Validate payload').first().json.event.health_assessment_id ? '&assessment_id=' + $('Validate payload').first().json.event.health_assessment_id : '' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "40f772c4-53b6-53c3-9d5b-1d18b1170c7f",
+      "name": "Decide action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        140
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Decide what the risk policy asks for, from the results the backend has stored\n// (not from the risk claimed in the event), raised to the event's risk floor.\nconst WORKFLOW = 'PredMaint - Machine risk event';\nconst RANK = { healthy: 0, warning: 1, high: 2, critical: 3 };\nconst PRIORITY_RANK = { low: 0, medium: 1, high: 2, critical: 3 };\nconst policy = $('Load policy').first().json;\nconst context = $input.first().json;\nconst { event, machine } = $('Validate payload').first().json;\nconst assessment = context.assessment;\nconst stored = assessment ? assessment.risk_level : context.machine.current_risk_level;\nconst payload = event.payload || {};\nconst floorKey = payload.to ? `${event.type}:${payload.to}` : event.type;\nconst floor = policy.event_risk_floor[floorKey] || policy.event_risk_floor[event.type] || null;\nconst candidates = [stored, floor].filter((level) => level in RANK);\nconst key = `machine-event:${event.id}`;\nconst base = {\n  workflow: WORKFLOW,\n  execution_id: String($execution.id),\n  event_id: event.id,\n  machine_id: machine.id,\n};\n\nconst evidence = [];\nif (assessment && assessment.failure) {\n  const f = assessment.failure;\n  evidence.push(`failure probability ${(f.failure_probability * 100).toFixed(1)}% `\n    + `(decision threshold ${(f.decision_threshold * 100).toFixed(1)}%)`);\n}\nif (assessment && assessment.anomaly && assessment.anomaly.is_anomaly) {\n  const a = assessment.anomaly;\n  evidence.push(`anomaly score ${a.anomaly_score.toFixed(2)} (threshold ${a.anomaly_threshold.toFixed(2)})`);\n}\nif (assessment && assessment.rul) {\n  evidence.push(`predicted remaining useful life ${Math.round(assessment.rul.predicted_rul_cycles)} cycles `\n    + '(an estimate, not a failure date)');\n}\nif (event.type.startsWith('sensor_limit') && payload.channel) {\n  evidence.push(`${payload.channel} = ${payload.value} beyond its rule-based ${payload.to} limit`);\n}\nconst evidenceText = evidence.join('; ') || event.message;\n\nlet action;\nlet reason;\nlet risk = null;\nlet rule = null;\nif (!context.machine.is_active) {\n  action = 'ignore';\n  reason = 'machine is deactivated';\n} else if (!candidates.length) {\n  action = 'ignore';\n  reason = 'machine has no assessment yet and the event implies no risk';\n} else {\n  risk = candidates.reduce((a, b) => (RANK[b] > RANK[a] ? b : a));\n  rule = policy.risk[risk];\n  action = rule.action;\n  reason = `${risk} risk (stored: ${stored || 'none'}, event floor: ${floor || 'none'}) -> ${rule.action}`;\n}\n\n// An unresolved automatic ticket raised by another event covers this one. If\n// this very event already has a ticket run, it is a redelivery: go through the\n// backend again (idempotent) so anything left unfinished, such as a failed\n// notification, is completed.\nconst automaticTicket = context.active_tickets.find((t) => t.source === 'automatic') || null;\nconst ownRun = (context.event_runs || []).find((r) => r.idempotency_key === `${key}:ticket`) || null;\nconst ticketCovered = Boolean(\n  action === 'ticket' && automaticTicket && !ownRun\n  && PRIORITY_RANK[automaticTicket.priority] >= PRIORITY_RANK[rule.priority],\n);\nconst recommended = assessment ? assessment.recommended_action : event.message;\n\nreturn [{ json: {\n  action, reason, risk, stored_risk: stored, risk_floor: floor, rule, key,\n  notify: Boolean(rule && rule.notify),\n  event, machine: context.machine, assessment, evidence: evidenceText,\n  existing_ticket: automaticTicket, ticket_covered: ticketCovered,\n  decision_run: { ...base, idempotency_key: `${key}:decision` },\n  ticket_request: action === 'ticket' ? {\n    ...base,\n    idempotency_key: `${key}:ticket`,\n    risk_level: risk,\n    priority: rule.priority,\n    condition: `${risk} risk`,\n    recommended_action: recommended.slice(0, 2000),\n    evidence: evidenceText.slice(0, 2000),\n    due_hours: rule.due_hours,\n    assign: rule.assign,\n    assessment_id: assessment ? assessment.id : null,\n  } : null,\n  inspection_request: action === 'inspection' ? {\n    ...base,\n    idempotency_key: `${key}:inspection`,\n    risk_level: risk,\n    reason: `${risk} risk on ${machine.asset_tag}: ${evidenceText}. ${recommended}`.slice(0, 2000),\n    due_in_days: rule.inspection_due_days,\n  } : null,\n} }];\n"
+      }
+    },
+    {
+      "id": "2d35e5e3-c264-589b-8436-3742df2f040f",
+      "name": "Route by action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1760,
+        140
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "31e7a70e-0b1c-5e4d-a1c8-c3906084c23a",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "ticket",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "7af688a2-27f8-58e6-8321-823f2b81ef46",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "inspection",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "inspection"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "4da8ea0c-1efc-5efb-89bc-3b9b88393b2f",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "monitor",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "monitor"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "ignore"
+        }
+      }
+    },
+    {
+      "id": "dc1e56b4-af3c-5c4b-9da3-449f1be1652c",
+      "name": "Unresolved ticket already covers it?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        -40
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e0f21169-bcdd-5411-8436-703794d1bc27",
+              "leftValue": "={{ $json.ticket_covered }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "a4413db1-b365-58a0-a600-10f6e6e6eb79",
+      "name": "Record existing ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ...$json.decision_run, status: 'skipped', action: 'already_open', detail: { ticket_id: $json.existing_ticket.id, reason: 'an unresolved automatic ticket with this priority or higher exists', risk: $json.risk } }) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "03edceab-c785-5d66-89c5-f4b4f66e530b",
+      "name": "Open or escalate ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        20
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/tickets",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ticket_request) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "42edb5b1-27d2-5bbe-9546-4df6dd52202c",
+      "name": "Recommend inspection",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        180
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/inspections",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.inspection_request) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "4e138e09-e314-5717-ac7a-6356e50c8d30",
+      "name": "Record decision",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        340
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ...$json.decision_run, status: 'skipped', action: $json.action === 'monitor' ? 'monitor' : 'ignored', detail: { risk: $json.risk, reason: $json.reason } }) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "11be4eee-d3bd-5946-8b90-f68c5922d401",
+      "name": "Prepare notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Notify only when the action changed something and was not announced before\n// (a redelivered event finds the earlier run already notified).\nconst decision = $('Decide action').first().json;\nconst result = $input.first().json;\nconst machine = decision.machine;\nconst changed = ['created', 'escalated'].includes(result.action) || result.assigned_now === true;\nconst shouldNotify = Boolean(decision.notify && changed && !result.notified);\nconst critical = decision.risk === 'critical' || decision.event.type === 'critical_failure_predicted';\nconst kind = decision.action === 'inspection'\n  ? 'inspection_recommended'\n  : (critical ? 'critical_failure_alert' : 'high_risk_alert');\nconst title = {\n  critical_failure_alert: `CRITICAL failure risk: ${machine.asset_tag}`,\n  high_risk_alert: `High risk: ${machine.asset_tag}`,\n  inspection_recommended: `Inspection recommended: ${machine.asset_tag}`,\n}[kind];\nconst lines = [\n  `Machine: ${machine.name} (${machine.asset_tag}), criticality ${machine.criticality}`,\n  `Risk level: ${decision.risk}`,\n  `Evidence: ${decision.evidence}`,\n];\nif (decision.assessment) lines.push(`Recommended action: ${decision.assessment.recommended_action}`);\nif (result.ticket) {\n  const t = result.ticket;\n  const verb = result.action === 'created' ? 'New maintenance ticket' : `Ticket ${result.action}`;\n  const due = t.due_at ? new Date(t.due_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'no due date';\n  lines.push(`${verb} #${t.id}: priority ${t.priority}, due ${due}, `\n    + `assigned to ${t.assigned_to ? t.assigned_to.full_name : 'nobody yet'}`);\n}\nif (result.schedule) {\n  lines.push(`Inspection scheduled #${result.schedule.id} for `\n    + `${result.schedule.next_due_at.slice(0, 10)}`);\n}\nlines.push(`Event #${decision.event.id}: ${decision.event.title}`);\nlines.push('Model outputs are predictions, not measurements.');\nconst runKey = (decision.ticket_request || decision.inspection_request || decision.decision_run).idempotency_key;\nreturn [{ json: {\n  should_notify: shouldNotify,\n  run_key: runKey,\n  result,\n  notification: { kind, severity: critical ? 'critical' : 'warning', title, lines },\n} }];\n"
+      }
+    },
+    {
+      "id": "8abe5bb5-2e9c-569e-8431-72ffa0232938",
+      "name": "Notify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0657afa3-e08d-542c-98f6-64fcfcb1f935",
+              "leftValue": "={{ $json.should_notify }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "6932e985-02fb-5ccb-8dfe-f0c3ad170b5b",
+      "name": "Send notification",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "pmNotify00000001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "3a849e0d-4f39-5397-ad9c-8f56b3fec766",
+      "name": "Record notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: $('Prepare notification').first().json.run_key, workflow: 'PredMaint - Machine risk event', execution_id: String($execution.id), status: 'succeeded', notified: $json.delivered, detail: { notification: { telegram: $json.telegram, email: $json.email, errors: $json.errors } } }) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "cefe2f77-6c35-5fee-b881-26823c86f10a",
+      "name": "Delivered?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3300,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e24c7728-94f3-58f6-83ae-808bdbd7f779",
+              "leftValue": "={{ $('Send notification').first().json.delivered }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "6a3cdb92-c755-547b-aaca-121302429e00",
+      "name": "Ask for redelivery",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3520,
+        120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'retry', reason: 'notification could not be delivered' }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}"
+        }
+      }
+    },
+    {
+      "id": "ba4adeb1-352e-53f0-9167-bad9b1a6be6f",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3520,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'processed', event_id: $('Decide action').first().json.event.id, action: $('Decide action').first().json.action, risk: $('Decide action').first().json.risk, reason: $('Decide action').first().json.reason }) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    },
+    {
+      "id": "0e9124ad-084d-5ee1-bf76-0c2cdf263ee4",
+      "name": "Classify failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        620
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// A backend call failed after its retries. 4xx answers are permanent (retrying\n// cannot help): acknowledge so the event is not redelivered. Anything else\n// (5xx, timeouts, connection errors) asks the API to redeliver later.\nconst item = $input.first().json;\nconst error = item.error || {};\nconst text = [error.httpCode, error.message, error.description].filter(Boolean).join(' ');\nconst match = String(error.httpCode || '').match(/^\\d{3}$/) || text.match(/\\b([45]\\d\\d)\\b/);\nconst status = match ? Number(match[1] || match[0]) : null;\nconst permanent = status !== null && status >= 400 && status < 500 && ![408, 425, 429].includes(status);\nlet eventId = null;\nlet machineId = null;\ntry {\n  const validated = $('Validate payload').first().json;\n  eventId = validated.event ? validated.event.id : null;\n  machineId = validated.machine ? validated.machine.id : null;\n} catch (e) {\n  // The failure happened before the payload was validated.\n}\nreturn [{ json: {\n  permanent,\n  http_status: status,\n  respond_status: permanent ? 200 : 503,\n  message: (error.message || 'backend call failed').slice(0, 1500),\n  run: {\n    idempotency_key: `machine-event:${eventId}:failure`,\n    workflow: 'PredMaint - Machine risk event',\n    execution_id: String($execution.id),\n    event_id: eventId,\n    machine_id: machineId,\n    status: 'failed',\n    action: permanent ? 'rejected' : 'retry_requested',\n    error: (error.message || 'backend call failed').slice(0, 1500),\n    detail: { http_status: status, permanent },\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "df816708-a046-5036-8f81-ce146e16c670",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        620
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.run) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "5e078456-fc04-5dd0-9d4e-b8b709fdb9de",
+      "name": "Report failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2860,
+        620
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $('Classify failure').first().json.permanent ? 'rejected' : 'retry', error: $('Classify failure').first().json.message }) }}",
+        "options": {
+          "responseCode": "={{ $('Classify failure').first().json.respond_status }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive machine event": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Validate payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate payload": {
+      "main": [
+        [
+          {
+            "node": "Payload valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload valid?": {
+      "main": [
+        [
+          {
+            "node": "Load policy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load policy": {
+      "main": [
+        [
+          {
+            "node": "Load machine context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load machine context": {
+      "main": [
+        [
+          {
+            "node": "Decide action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide action": {
+      "main": [
+        [
+          {
+            "node": "Route by action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by action": {
+      "main": [
+        [
+          {
+            "node": "Unresolved ticket already covers it?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Recommend inspection",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unresolved ticket already covers it?": {
+      "main": [
+        [
+          {
+            "node": "Record existing ticket",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Open or escalate ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open or escalate ticket": {
+      "main": [
+        [
+          {
+            "node": "Prepare notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recommend inspection": {
+      "main": [
+        [
+          {
+            "node": "Prepare notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record existing ticket": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record decision": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare notification": {
+      "main": [
+        [
+          {
+            "node": "Notify?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify?": {
+      "main": [
+        [
+          {
+            "node": "Send notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification": {
+      "main": [
+        [
+          {
+            "node": "Record notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record notification": {
+      "main": [
+        [
+          {
+            "node": "Delivered?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delivered?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivered?": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask for redelivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify failure": {
+      "main": [
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Report failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "pmErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

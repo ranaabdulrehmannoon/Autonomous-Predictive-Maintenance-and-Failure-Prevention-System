@@ -1,0 +1,27 @@
+# Build context of the backend image (repository root). Only the Python
+# workspace sources are needed; data, models and secrets stay out of images
+# (they are mounted or passed at runtime).
+.git
+.github
+.env
+.env.*
+!.env.example
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+**/htmlcov
+frontend
+datasets
+ml/artifacts
+reports
+mlruns
+tests
+automation
+infrastructure
+docs
+**/node_modules
+**/*.log

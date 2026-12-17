@@ -1,0 +1,24 @@
+# Prometheus scrape configuration for the PredMaint stack.
+# Only services that really expose Prometheus metrics are scraped.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # FastAPI backend: HTTP traffic, ingestion, inference, automation delivery,
+  # and database-derived state (see backend/src/predmaint_api/metrics.py).
+  - job_name: predmaint-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+
+  # n8n workflow engine (N8N_METRICS=true): process, HTTP and workflow metrics.
+  - job_name: n8n
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["n8n:5678"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

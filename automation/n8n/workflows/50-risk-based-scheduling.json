@@ -1,0 +1,580 @@
+{
+  "id": "pmScheduler00001",
+  "name": "PredMaint - Risk-based maintenance scheduling",
+  "active": true,
+  "nodes": [
+    {
+      "id": "4fcd05fa-f5e1-55bc-9c38-43ecd7ded34d",
+      "name": "On schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6,
+              "triggerAtMinute": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dca66e04-3588-5883-a015-f888f086b820",
+      "name": "Run now (signed)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        360
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "predmaint/run/maintenance-plan",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "bcd4dd71-b77c-518d-ae98-17ea068b203a"
+    },
+    {
+      "id": "1eba2ec0-d525-5389-83e2-8c5fc515b57b",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        360
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Accept only requests signed by the PredMaint API: HMAC-SHA256 over\n// \"<timestamp>.<raw body>\" with the shared secret, sent at most 5 minutes ago.\nconst crypto = require('crypto');\nconst secret = $env.PREDMAINT_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst reject = (status, error) => [{ json: { valid: false, status, error } }];\n\nif (secret.length < 32) return reject(500, 'PREDMAINT_WEBHOOK_SECRET is not configured');\nconst timestamp = String(headers['x-predmaint-timestamp'] || '');\nconst signature = String(headers['x-predmaint-signature'] || '');\nif (!/^\\d{9,12}$/.test(timestamp) || !signature.startsWith('v1=')) {\n  return reject(401, 'missing or malformed signature headers');\n}\nif (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {\n  return reject(401, 'timestamp outside the 5 minute window (possible replay)');\n}\nlet raw;\ntry {\n  raw = await this.helpers.getBinaryDataBuffer(0, 'data');\n} catch (error) {\n  return reject(400, 'request body is missing');\n}\nconst expected = Buffer.from(\n  'v1=' + crypto.createHmac('sha256', secret).update(timestamp + '.').update(raw).digest('hex'),\n);\nconst given = Buffer.from(signature);\nif (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {\n  return reject(401, 'invalid signature');\n}\nlet body = {};\nif (raw.length) {\n  try {\n    body = JSON.parse(raw.toString('utf8'));\n  } catch (error) {\n    return reject(400, 'body is not valid JSON');\n  }\n}\nreturn [{ json: { valid: true, body, delivery_id: headers['x-predmaint-delivery'] || null } }];\n"
+      }
+    },
+    {
+      "id": "ecaf9d04-53d1-54d3-8503-a582dce48cbd",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c9c514a2-c7cf-5db5-abff-1401cf436155",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "8b28d3bf-2acf-59d9-bff8-e757b8cb8e5f",
+      "name": "Reject request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        520
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      }
+    },
+    {
+      "id": "1b4b3dd4-65c0-579f-b656-83714f33d6c8",
+      "name": "Plan maintenance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        240
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/maintenance-plan",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ dry_run: false, workflow: $workflow.name, execution_id: String($execution.id), idempotency_key: 'maintenance-plan:' + $execution.id }) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "681dab2e-d3eb-599e-8a3c-577298c70eb0",
+      "name": "Summarize plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Announce new or moved maintenance jobs; stay quiet when nothing changed.\nconst plan = $input.first().json;\nconst changed = (plan.decisions || []).filter((d) => ['created', 'rescheduled'].includes(d.outcome));\nconst lines = changed.map((d) => {\n  const due = d.target_due_at.slice(0, 16).replace('T', ' ');\n  const who = d.schedule && d.schedule.assigned_to ? d.schedule.assigned_to.full_name : 'unassigned';\n  return `${d.outcome === 'created' ? 'Scheduled' : 'Moved earlier'}: ${d.machine.asset_tag} `\n    + `(${d.risk_level} risk, ${d.machine.criticality} criticality) by ${due} UTC, ${who}`;\n});\nlines.push(plan.note);\nreturn [{ json: {\n  plan,\n  has_changes: changed.length > 0 && !plan.duplicate,\n  notification: {\n    kind: 'maintenance_scheduled',\n    severity: changed.some((d) => d.risk_level === 'critical') ? 'warning' : 'info',\n    title: `Risk-based scheduling: ${changed.length} maintenance job(s) planned`,\n    lines,\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "1f7ac59b-9058-5a32-8a49-fe09c2dc36df",
+      "name": "Anything to send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "79666a4f-8fd9-5b73-9117-ac4c4c546113",
+              "leftValue": "={{ $json.has_changes }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "a80a8d25-dbca-5fb9-b435-a26148efae48",
+      "name": "Send notification",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "pmNotify00000001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "f70f884f-fe19-5893-b9e0-928c627479f8",
+      "name": "Record run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'maintenance-plan-notice:' + $execution.id, workflow: $workflow.name, execution_id: String($execution.id), status: $json.delivered ? 'succeeded' : 'failed', action: 'maintenance-plan-notice', notified: $json.delivered, detail: { telegram: $json.telegram, email: $json.email, errors: $json.errors } }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "61c04927-5038-5b9b-871d-27855f842e3f",
+      "name": "Started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "389be1ca-691d-5983-9223-50f143dfb02f",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "81b1bb4d-6a43-5218-bab8-4598e7efd13a",
+      "name": "Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'done', workflow: 'PredMaint - Risk-based maintenance scheduling', execution_id: $execution.id }) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    },
+    {
+      "id": "4783d697-0443-5710-b98e-05a2b4f69b86",
+      "name": "Describe failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        640
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $input.first().json.error || {};\nreturn [{ json: { message: (e.message || 'backend call failed').slice(0, 1500) } }];"
+      }
+    },
+    {
+      "id": "a7128912-2f7e-5450-8769-35d15c3fdb9c",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        640
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'pmScheduler00001:failure:' + $execution.id, workflow: 'PredMaint - Risk-based maintenance scheduling', execution_id: String($execution.id), status: 'failed', action: 'failed', error: $json.message }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "d696c14f-c17e-5519-8ecf-7fe63d992543",
+      "name": "Failed run started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        640
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "790d099f-dc31-5d80-8ff2-ad9c36d3fa8b",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "3932fc47-9174-51b5-948d-f67c69faa082",
+      "name": "Report failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        640
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'failed', error: $('Describe failure').first().json.message }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now (signed)": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Plan maintenance",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On schedule": {
+      "main": [
+        [
+          {
+            "node": "Plan maintenance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan maintenance": {
+      "main": [
+        [
+          {
+            "node": "Summarize plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Describe failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize plan": {
+      "main": [
+        [
+          {
+            "node": "Anything to send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to send?": {
+      "main": [
+        [
+          {
+            "node": "Send notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification": {
+      "main": [
+        [
+          {
+            "node": "Record run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record run": {
+      "main": [
+        [
+          {
+            "node": "Started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe failure": {
+      "main": [
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Failed run started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed run started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Report failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "pmErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

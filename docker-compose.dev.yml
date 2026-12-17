@@ -1,0 +1,9 @@
+# Development override: publishes PostgreSQL on 127.0.0.1 for host-side work
+# (pytest, Alembic, running the API with `uv run`). The main compose file keeps
+# the database on the internal network only.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
+services:
+  postgres:
+    ports:
+      - "${POSTGRES_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"

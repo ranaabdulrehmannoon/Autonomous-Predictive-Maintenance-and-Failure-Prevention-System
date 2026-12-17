@@ -1,0 +1,580 @@
+{
+  "id": "pmReminders00001",
+  "name": "PredMaint - Maintenance reminders",
+  "active": true,
+  "nodes": [
+    {
+      "id": "eafeac20-f10f-52db-9b4e-f6b89e4087be",
+      "name": "On schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1,
+              "triggerAtMinute": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c6c32341-9eef-5ad5-976f-16e394911049",
+      "name": "Run now (signed)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        360
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "predmaint/run/reminders",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "a7484493-90f6-5f1f-abba-b74ba1cb1fa4"
+    },
+    {
+      "id": "13b18531-941e-5712-b353-005d00eacd2d",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        360
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Accept only requests signed by the PredMaint API: HMAC-SHA256 over\n// \"<timestamp>.<raw body>\" with the shared secret, sent at most 5 minutes ago.\nconst crypto = require('crypto');\nconst secret = $env.PREDMAINT_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst reject = (status, error) => [{ json: { valid: false, status, error } }];\n\nif (secret.length < 32) return reject(500, 'PREDMAINT_WEBHOOK_SECRET is not configured');\nconst timestamp = String(headers['x-predmaint-timestamp'] || '');\nconst signature = String(headers['x-predmaint-signature'] || '');\nif (!/^\\d{9,12}$/.test(timestamp) || !signature.startsWith('v1=')) {\n  return reject(401, 'missing or malformed signature headers');\n}\nif (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {\n  return reject(401, 'timestamp outside the 5 minute window (possible replay)');\n}\nlet raw;\ntry {\n  raw = await this.helpers.getBinaryDataBuffer(0, 'data');\n} catch (error) {\n  return reject(400, 'request body is missing');\n}\nconst expected = Buffer.from(\n  'v1=' + crypto.createHmac('sha256', secret).update(timestamp + '.').update(raw).digest('hex'),\n);\nconst given = Buffer.from(signature);\nif (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {\n  return reject(401, 'invalid signature');\n}\nlet body = {};\nif (raw.length) {\n  try {\n    body = JSON.parse(raw.toString('utf8'));\n  } catch (error) {\n    return reject(400, 'body is not valid JSON');\n  }\n}\nreturn [{ json: { valid: true, body, delivery_id: headers['x-predmaint-delivery'] || null } }];\n"
+      }
+    },
+    {
+      "id": "5b7aa9a6-5a34-52bb-98dc-6d3c418af339",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8e931035-86c7-53c1-bf0b-3ca84a4d76c8",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "4522af5a-5f93-58fa-98cf-aed0c3d3ca10",
+      "name": "Reject request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        520
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      }
+    },
+    {
+      "id": "ef82492c-2e34-5c7b-a1b9-524f1044398b",
+      "name": "Claim due reminders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        240
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/reminders/claim",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workflow: $workflow.name, execution_id: String($execution.id) }) }}"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "0149719c-b119-5355-b947-78225a0db422",
+      "name": "Compose reminders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// One message listing everything due soon or overdue.\nconst claim = $input.first().json;\nconst items = claim.claimed || [];\nconst fmt = (iso) => new Date(iso).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\nconst lines = items.map((item) => {\n  const what = item.kind === 'ticket'\n    ? `Ticket #${item.id} (${item.priority})` : `Schedule #${item.id} (${item.schedule_type})`;\n  const who = item.assigned_to ? item.assigned_to.full_name : 'unassigned';\n  return `${item.overdue ? 'OVERDUE ' : ''}${what} ${item.machine.asset_tag}: ${item.title} - due ${fmt(item.due_at)}, ${who}`;\n});\nconst overdue = items.filter((item) => item.overdue).length;\nreturn [{ json: {\n  has_items: items.length > 0,\n  keys: items.map((item) => item.key),\n  notification: {\n    kind: 'maintenance_reminder',\n    severity: overdue ? 'warning' : 'info',\n    title: `Maintenance reminders: ${items.length} due within ${claim.window_hours} h`\n      + (overdue ? `, ${overdue} overdue` : ''),\n    lines,\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "44a27976-a2f1-555d-b203-3f543e411982",
+      "name": "Anything to send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "330236f3-f183-580a-9916-15e78e5c0348",
+              "leftValue": "={{ $json.has_items }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "62e7cfa7-20e9-5641-8d7e-cd90f7215330",
+      "name": "Send notification",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "pmNotify00000001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "6e0c97ca-644b-5252-860d-f64f51215e25",
+      "name": "Confirm reminders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/reminders/confirm",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ keys: $('Compose reminders').first().json.keys, delivered: $json.delivered, error: ($json.errors || []).join('; ') || null }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "65f028d5-653b-55dd-8477-01a8a8aeeb86",
+      "name": "Started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "15fe8079-9771-5274-9e17-839f9c934291",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "8ea7af86-742d-5a7f-a44c-1dd7a0d413e8",
+      "name": "Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'done', workflow: 'PredMaint - Maintenance reminders', execution_id: $execution.id }) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    },
+    {
+      "id": "9d1647fa-4fb7-5eff-b749-acb2be983eeb",
+      "name": "Describe failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        640
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $input.first().json.error || {};\nreturn [{ json: { message: (e.message || 'backend call failed').slice(0, 1500) } }];"
+      }
+    },
+    {
+      "id": "12636f45-33dc-5464-8f83-694e76926ca6",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        640
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'pmReminders00001:failure:' + $execution.id, workflow: 'PredMaint - Maintenance reminders', execution_id: String($execution.id), status: 'failed', action: 'failed', error: $json.message }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "d73a94b7-94ba-54cd-b716-6224ddd3910b",
+      "name": "Failed run started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        640
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0d3c9570-308c-5a4c-b977-f1d1470fc55b",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "80f2ec23-8c27-508d-aca4-a128edca1712",
+      "name": "Report failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        640
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'failed', error: $('Describe failure').first().json.message }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now (signed)": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Claim due reminders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On schedule": {
+      "main": [
+        [
+          {
+            "node": "Claim due reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim due reminders": {
+      "main": [
+        [
+          {
+            "node": "Compose reminders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Describe failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose reminders": {
+      "main": [
+        [
+          {
+            "node": "Anything to send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to send?": {
+      "main": [
+        [
+          {
+            "node": "Send notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification": {
+      "main": [
+        [
+          {
+            "node": "Confirm reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe failure": {
+      "main": [
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Failed run started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed run started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Report failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm reminders": {
+      "main": [
+        [
+          {
+            "node": "Started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "pmErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

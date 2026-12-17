@@ -1,0 +1,9 @@
+# Normalise line endings so the repo behaves the same on Windows, macOS, Linux
+# and inside Linux containers (shell scripts with CRLF break in Docker).
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.pdf binary
+*.zip binary

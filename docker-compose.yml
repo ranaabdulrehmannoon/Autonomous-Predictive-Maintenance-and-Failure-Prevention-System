@@ -1,0 +1,349 @@
+# PredMaint: the complete Predictive Maintenance system in Docker Compose.
+#
+#   docker compose build                      # build the local images
+#   docker compose up -d --wait               # start everything, wait until healthy
+#   docker compose --profile simulator up -d  # also stream simulated machines
+#
+# Start-up order (enforced with health checks, no sleeps):
+#   postgres (healthy) -> migrate (Alembic, runs once and exits 0) -> backend (healthy) -> frontend
+#   postgres (healthy) -> mlflow;  mock-sink (healthy) -> n8n;  prometheus (healthy) -> grafana
+#
+# Configuration and secrets come from `.env` (copy `.env.example`, then run
+# `uv run python scripts/init_env.py` to generate secrets). Nothing secret is
+# baked into an image. Only browser-facing ports are published, on 127.0.0.1;
+# PostgreSQL and Prometheus are reachable on the internal network only (use
+# docker-compose.dev.yml to publish PostgreSQL for host-side tests).
+
+name: predictive-maintenance
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  logging: *logging
+
+x-backend-image: &backend-image
+  image: predmaint/backend:${PREDMAINT_IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+
+x-database-env: &database-env
+  POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env (copy .env.example to .env)}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example to .env)}
+  POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env (copy .env.example to .env)}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_IMAGE_TAG:-17-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env (copy .env.example to .env)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example to .env)}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env (copy .env.example to .env)}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # `-h 127.0.0.1` matters: during first-time initialisation the image
+      # runs a temporary server on the unix socket only, so checking over TCP
+      # keeps the container "starting" until the real server is accepting
+      # connections.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    shm_size: 256mb
+    mem_limit: 1g
+    <<: *hardening
+
+  # One-shot: applies Alembic migrations, then exits. The backend starts only
+  # after it exited successfully, so the API never runs against an old schema
+  # and only one process ever migrates.
+  migrate:
+    <<: [*backend-image, *hardening]
+    command: ["predmaint-api", "migrate", "upgrade"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *database-env
+      PDM_API_JWT_SECRET: ${PDM_API_JWT_SECRET:-}  # required: the API refuses to start without it
+    mem_limit: 512m
+
+  # FastAPI backend with the ML engine. Reads its PDM_API_* / PDM_* settings
+  # from .env; the container-specific addresses below override the host ones.
+  backend:
+    <<: [*backend-image, *hardening]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *database-env
+      PDM_API_JWT_SECRET: ${PDM_API_JWT_SECRET:-}  # required: the API refuses to start without it
+      PDM_PROJECT_ROOT: /app
+      PDM_API_LOG_JSON: "true"
+      # Accounts are created by an administrator; set true to allow viewer self-sign-up.
+      PDM_API_ALLOW_REGISTRATION: ${PDM_API_ALLOW_REGISTRATION:-false}
+      PDM_API_WARM_MODELS_ON_STARTUP: ${PDM_API_WARM_MODELS_ON_STARTUP:-true}
+      PDM_API_AUTOMATION_WEBHOOK_URL: http://n8n:5678/webhook/predmaint/machine-event
+      PDM_MLFLOW_TRACKING_URI: http://mlflow:5000
+      PDM_API_MLOPS_MLFLOW_UI_URL: http://localhost:${MLFLOW_PORT:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      # The dashboard runs in the browser and calls the API directly.
+      - "${API_BIND_HOST:-127.0.0.1}:${API_PORT:-8000}:8000"
+    volumes:
+      # Trained model registry, datasets and reports live on the host (they
+      # are git-ignored and large); retraining and drift references write here.
+      - ./ml/artifacts:/app/ml/artifacts
+      - ./datasets:/app/datasets
+      - ./reports:/app/reports
+    mem_limit: 4g
+
+  frontend:
+    image: predmaint/frontend:${PREDMAINT_IMAGE_TAG:-local}
+    build:
+      context: ./frontend
+      args:
+        # Where the *browser* reaches the API (compiled into the bundle).
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
+    mem_limit: 512m
+    <<: *hardening
+
+  # Workflow engine: n8n Community Edition (Sustainable Use License; free to
+  # self-host for internal use). Workflows are imported from the repository.
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_IMAGE_TAG:-2.47.7}
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/automation/n8n/entrypoint.sh"]
+    command: ["start"]
+    depends_on:
+      mock-sink:
+        condition: service_healthy
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-}
+      N8N_OWNER_EMAIL: ${N8N_OWNER_EMAIL:-}
+      N8N_OWNER_PASSWORD: ${N8N_OWNER_PASSWORD:-}
+      N8N_IMPORT_WORKFLOWS_ON_START: ${N8N_IMPORT_WORKFLOWS_ON_START:-true}
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      N8N_EDITOR_BASE_URL: http://localhost:${N8N_PORT:-5678}/
+      WEBHOOK_URL: http://localhost:${N8N_PORT:-5678}/
+      GENERIC_TIMEZONE: ${N8N_TIMEZONE:-UTC}
+      TZ: ${N8N_TIMEZONE:-UTC}
+      # No outbound calls to n8n's own services, no public REST API.
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_PUBLIC_API_DISABLED: "true"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      # Prometheus metrics at /metrics (scraped on the internal network only).
+      N8N_METRICS: "true"
+      DB_SQLITE_POOL_SIZE: "2"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "336"
+      # Workflows read their configuration from these variables; only the
+      # variables below are passed to the container.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      # The containerised API. Set PREDMAINT_API_URL=http://host.docker.internal:8000
+      # to use an API running on the host instead.
+      PREDMAINT_API_URL: ${PREDMAINT_API_URL:-http://backend:8000}
+      PREDMAINT_AUTOMATION_API_KEY: ${AUTOMATION_API_KEY:-}
+      PREDMAINT_WEBHOOK_SECRET: ${AUTOMATION_WEBHOOK_SECRET:-}
+      NOTIFY_TELEGRAM_ENABLED: ${NOTIFY_TELEGRAM_ENABLED:-true}
+      TELEGRAM_API_BASE_URL: ${TELEGRAM_API_BASE_URL:-http://mock-sink:8025}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-local-mock-token}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-local-mock-chat}
+      NOTIFY_EMAIL_ENABLED: ${NOTIFY_EMAIL_ENABLED:-true}
+      NOTIFY_EMAIL_FROM: ${NOTIFY_EMAIL_FROM:-predmaint@localhost}
+      NOTIFY_EMAIL_TO: ${NOTIFY_EMAIL_TO:-maintenance-team@localhost}
+      SMTP_HOST: ${SMTP_HOST:-mock-sink}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    ports:
+      - "${N8N_BIND_HOST:-127.0.0.1}:${N8N_PORT:-5678}:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./automation/n8n:/automation/n8n:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz/readiness >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    mem_limit: 1g
+    <<: *hardening
+
+  # Local stand-in for Telegram and SMTP: records notifications, sends nothing.
+  # Point TELEGRAM_API_BASE_URL / SMTP_HOST at real services to deliver for real.
+  mock-sink:
+    build: ./automation/mock-sink
+    image: predmaint/mock-sink:local
+    restart: unless-stopped
+    environment:
+      MOCK_TELEGRAM_TOKEN: ${TELEGRAM_BOT_TOKEN:-local-mock-token}
+    ports:
+      # Published so tests and people can read what was "sent".
+      - "${N8N_BIND_HOST:-127.0.0.1}:${MOCK_SINK_PORT:-8025}:8025"
+    mem_limit: 128m
+    <<: *hardening
+
+  # MLflow tracking server and model registry (Apache-2.0). Runs, params,
+  # metrics and registered versions are stored in the `mlflow` database of the
+  # PostgreSQL server above; artifacts in the `mlflow_artifacts` volume, served
+  # through the tracking server (clients need no access to the volume).
+  mlflow:
+    build:
+      context: ./infrastructure/mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-3.17.2}
+    image: predmaint/mlflow:${MLFLOW_VERSION:-3.17.2}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MLFLOW_DB_HOST: postgres
+      MLFLOW_DB_PORT: "5432"
+      MLFLOW_DB_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env (copy .env.example to .env)}
+      MLFLOW_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example to .env)}
+      MLFLOW_DB_ADMIN_DATABASE: ${POSTGRES_DB:?Set POSTGRES_DB in .env (copy .env.example to .env)}
+      MLFLOW_DB_NAME: ${MLFLOW_DB_NAME:-mlflow}
+      MLFLOW_WORKERS: ${MLFLOW_WORKERS:-1}  # one worker: ~0.5 GB; each extra adds as much
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+      # The GenAI job system (seven background worker processes, ~1 GB) is not
+      # used by experiment tracking or the model registry.
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      # Host names the server answers to: the browser (localhost) and the
+      # backend container (mlflow:5000).
+      MLFLOW_SERVER_ALLOWED_HOSTS: localhost,localhost:*,127.0.0.1,127.0.0.1:*,mlflow,mlflow:*
+    ports:
+      # Loopback only: the open-source server has no authentication enabled.
+      - "${MLFLOW_BIND_HOST:-127.0.0.1}:${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    mem_limit: 1g
+    <<: *hardening
+
+  # Metrics store. Internal only: Grafana is the user interface.
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_IMAGE_TAG:-v3.15.1}
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 512m
+    <<: *hardening
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_IMAGE_TAG:-13.2.5}
+    restart: unless-stopped
+    # Refuse to start without an admin password (Grafana would fall back to
+    # admin/admin). Checked here, not with a required compose variable, so a
+    # partial .env does not block starting the other services.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - '[ -n "$$GF_SECURITY_ADMIN_PASSWORD" ] || { echo "GRAFANA_ADMIN_PASSWORD must be set in .env" >&2; exit 1; }; exec /run.sh'
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/predmaint-overview.json
+    ports:
+      - "${GRAFANA_BIND_HOST:-127.0.0.1}:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    <<: *hardening
+
+  # Optional: streams simulated CNC machines and a replayed C-MAPSS engine into
+  # the API over the real WebSocket ingestion path. Needs an engineer or admin
+  # account (PDM_SIM_EMAIL / PDM_SIM_PASSWORD in .env).
+  simulator:
+    <<: [*backend-image, *hardening]
+    profiles: ["simulator"]
+    restart: "no"
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      PDM_PROJECT_ROOT: /app
+      PDM_SIM_EMAIL: ${PDM_SIM_EMAIL:-}
+      PDM_SIM_PASSWORD: ${PDM_SIM_PASSWORD:-}
+    command:
+      - predmaint-api
+      - simulate
+      - --url
+      - http://backend:8000
+      - --machines
+      - "${SIM_MACHINES:-3}"
+      - --engines
+      - "${SIM_ENGINES:-1}"
+      - --interval
+      - "${SIM_INTERVAL:-1.0}"
+      - --quiet
+    volumes:
+      - ./datasets:/app/datasets:ro
+    mem_limit: 1g
+
+volumes:
+  postgres_data:
+  n8n_data:
+  mlflow_artifacts:
+  prometheus_data:
+  grafana_data:

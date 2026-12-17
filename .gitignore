@@ -1,0 +1,66 @@
+# --- Secrets and local configuration -------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Datasets: large, re-downloadable, never committed --------------------
+# Directory skeleton is kept through .gitkeep files; everything else under
+# datasets/ is produced by `predmaint-data` and stays local.
+/datasets/raw/**
+!/datasets/raw/**/
+!/datasets/raw/**/.gitkeep
+/datasets/processed/**
+!/datasets/processed/**/
+!/datasets/processed/**/.gitkeep
+/datasets/inventory.json
+/datasets/INVENTORY.md
+
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- ML artifacts (introduced in later phases) ----------------------------
+/ml/artifacts/
+mlruns/
+*.pkl
+*.joblib
+*.onnx
+*.pt
+*.h5
+
+# --- Node / frontend ------------------------------------------------------
+node_modules/
+.next/
+/frontend/dist/
+/frontend/build/
+npm-debug.log*
+
+# --- Editors and OS -------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs -----------------------------------------------------------------
+*.log
+logs/
+
+# --- Generated reports (regenerate with `predmaint-pipeline eda`) -----------
+/reports/
+
+# Generated locally by tooling
+AGENTS.md

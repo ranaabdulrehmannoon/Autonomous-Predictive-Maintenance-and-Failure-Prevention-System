@@ -1,0 +1,525 @@
+{
+  "id": "pmDailySummary01",
+  "name": "PredMaint - Daily health summary",
+  "active": true,
+  "nodes": [
+    {
+      "id": "103050ab-0c83-5b93-8450-30af8b72302e",
+      "name": "On schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 7,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "6b542a64-4421-59a2-8764-9fbde8773762",
+      "name": "Run now (signed)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        360
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "predmaint/run/daily-summary",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "9583d40a-6e0b-50e4-a329-d81defa5a1f1"
+    },
+    {
+      "id": "c9829b4b-adb7-5426-b42c-e27db96358d4",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        360
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Accept only requests signed by the PredMaint API: HMAC-SHA256 over\n// \"<timestamp>.<raw body>\" with the shared secret, sent at most 5 minutes ago.\nconst crypto = require('crypto');\nconst secret = $env.PREDMAINT_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst reject = (status, error) => [{ json: { valid: false, status, error } }];\n\nif (secret.length < 32) return reject(500, 'PREDMAINT_WEBHOOK_SECRET is not configured');\nconst timestamp = String(headers['x-predmaint-timestamp'] || '');\nconst signature = String(headers['x-predmaint-signature'] || '');\nif (!/^\\d{9,12}$/.test(timestamp) || !signature.startsWith('v1=')) {\n  return reject(401, 'missing or malformed signature headers');\n}\nif (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {\n  return reject(401, 'timestamp outside the 5 minute window (possible replay)');\n}\nlet raw;\ntry {\n  raw = await this.helpers.getBinaryDataBuffer(0, 'data');\n} catch (error) {\n  return reject(400, 'request body is missing');\n}\nconst expected = Buffer.from(\n  'v1=' + crypto.createHmac('sha256', secret).update(timestamp + '.').update(raw).digest('hex'),\n);\nconst given = Buffer.from(signature);\nif (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {\n  return reject(401, 'invalid signature');\n}\nlet body = {};\nif (raw.length) {\n  try {\n    body = JSON.parse(raw.toString('utf8'));\n  } catch (error) {\n    return reject(400, 'body is not valid JSON');\n  }\n}\nreturn [{ json: { valid: true, body, delivery_id: headers['x-predmaint-delivery'] || null } }];\n"
+      }
+    },
+    {
+      "id": "ca8aba27-719a-525d-9259-3a8400b71530",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "633c2250-5e8c-51f3-ad38-de3ecc44a414",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "00061bfa-7198-5660-a7ed-d084c9f8606c",
+      "name": "Reject request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        520
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      }
+    },
+    {
+      "id": "4986737b-22ee-55ce-aea5-e9ed88c8506d",
+      "name": "Load 24 h report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        240
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/reports/maintenance?hours=24",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "07b5f00b-a121-50dc-ab4e-b41ef3a5a655",
+      "name": "Compose summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Daily health summary, from the backend's report (all figures from the database).\nconst r = $input.first().json;\nconst m = r.machines;\nconst a = r.anomalies;\nconst t = r.tickets;\nconst day = r.generated_at.slice(0, 10);\nconst lines = [\n  `Monitored machines: ${m.monitored} - healthy ${m.by_risk.healthy}, warning ${m.by_risk.warning}, `\n    + `high ${m.by_risk.high}, critical ${m.by_risk.critical}, not assessed ${m.unassessed}`,\n  `New anomalies (24 h): ${a.new_detections} on ${a.machines_with_new_detections} machine(s); `\n    + `active now: ${a.currently_active}`,\n  `Critical failure alerts (24 h): ${r.critical_failure_alerts}`,\n  `Open tickets: ${t.open} (critical ${t.open_by_priority.critical}, high ${t.open_by_priority.high}), `\n    + `overdue ${t.overdue}; opened ${t.opened_in_period}, resolved ${t.resolved_in_period} in 24 h`,\n];\nif (r.attention.length) {\n  lines.push('Needs attention: ' + r.attention.map((x) => `${x.asset_tag} (${x.risk_level})`).join(', '));\n}\nlines.push(`Maintenance activities (24 h): ${r.recent_activities.length}`);\nlines.push(r.data_note);\nreturn [{ json: {\n  report: r,\n  notification: {\n    kind: 'daily_health_summary',\n    severity: m.by_risk.critical > 0 ? 'warning' : 'info',\n    title: `Daily machine health summary ${day}`,\n    lines,\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "0c3eb78e-0786-5d84-b748-b2bea58ffbad",
+      "name": "Send notification",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        160
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "pmNotify00000001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "4331af89-d943-5257-9347-de08ee2d9e50",
+      "name": "Record run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'daily-summary:' + $execution.id, workflow: $workflow.name, execution_id: String($execution.id), status: $json.delivered ? 'succeeded' : 'failed', action: 'daily-summary', notified: $json.delivered, detail: { telegram: $json.telegram, email: $json.email, errors: $json.errors } }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "245fc354-3d40-5931-8224-5de913a52c15",
+      "name": "Started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "20de58f1-7826-59df-863e-17171189b3ab",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "86377636-e76b-5518-9364-9a87bb506d3f",
+      "name": "Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'done', workflow: 'PredMaint - Daily health summary', execution_id: $execution.id }) }}",
+        "options": {
+          "responseCode": "={{ 200 }}"
+        }
+      }
+    },
+    {
+      "id": "5de7a2bc-bc7e-5555-b53b-68293ce14254",
+      "name": "Describe failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        640
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $input.first().json.error || {};\nreturn [{ json: { message: (e.message || 'backend call failed').slice(0, 1500) } }];"
+      }
+    },
+    {
+      "id": "59aa81e2-7397-52c9-b957-4c0194496df2",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        640
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'pmDailySummary01:failure:' + $execution.id, workflow: 'PredMaint - Daily health summary', execution_id: String($execution.id), status: 'failed', action: 'failed', error: $json.message }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "2d6fe2f7-b116-5091-8d3b-7f68101c5d7f",
+      "name": "Failed run started by webhook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        640
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "39d17fcd-47e7-5643-a715-6d0894eda9a5",
+              "leftValue": "={{ $('Signature valid?').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "dcd38e8e-0ae4-5061-8c1a-3ae2f5515f4a",
+      "name": "Report failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        640
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'failed', error: $('Describe failure').first().json.message }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now (signed)": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Load 24 h report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On schedule": {
+      "main": [
+        [
+          {
+            "node": "Load 24 h report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load 24 h report": {
+      "main": [
+        [
+          {
+            "node": "Compose summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Describe failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose summary": {
+      "main": [
+        [
+          {
+            "node": "Send notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification": {
+      "main": [
+        [
+          {
+            "node": "Record run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record run": {
+      "main": [
+        [
+          {
+            "node": "Started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe failure": {
+      "main": [
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Failed run started by webhook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed run started by webhook?": {
+      "main": [
+        [
+          {
+            "node": "Report failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "pmErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

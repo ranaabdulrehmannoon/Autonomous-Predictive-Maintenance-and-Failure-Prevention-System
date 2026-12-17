@@ -1,0 +1,159 @@
+{
+  "id": "pmErrorHandler01",
+  "name": "PredMaint - Error handler",
+  "active": true,
+  "nodes": [
+    {
+      "id": "8fc988c7-0b37-58be-bd54-de5eed4e04af",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "df8ad585-7c10-51b7-97d1-e5306455d646",
+      "name": "Describe failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Describe a failed workflow execution for the run log and the operators.\nconst data = $input.first().json;\nconst execution = data.execution || {};\nconst workflow = data.workflow || {};\nconst error = execution.error || {};\nconst node = (error.node && error.node.name) || execution.lastNodeExecuted || 'unknown node';\nconst message = (error.message || 'unknown error').slice(0, 1500);\nreturn [{ json: {\n  run: {\n    idempotency_key: `workflow-error:${workflow.id || 'unknown'}:${execution.id || Date.now()}`,\n    workflow: workflow.name || 'unknown',\n    execution_id: execution.id ? String(execution.id) : null,\n    status: 'failed',\n    action: 'workflow_error',\n    error: message,\n    detail: { node, mode: execution.mode || null },\n  },\n  notification: {\n    kind: 'workflow_error',\n    severity: 'warning',\n    title: `Automation failure: ${workflow.name || 'unknown workflow'}`,\n    lines: [`Node: ${node}`, `Error: ${message}`, `Execution: ${execution.id || 'n/a'}`],\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "462cc844-bd9d-57d6-87b7-ced7496db268",
+      "name": "Record failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PREDMAINT_API_URL }}/api/v1/automation/runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.PREDMAINT_AUTOMATION_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.run) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "86264162-d4ff-5d9a-bcfd-90d2bc81646e",
+      "name": "Alert content",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: $('Describe failure').first().json.notification }];"
+      }
+    },
+    {
+      "id": "7e0df2bd-05ab-5528-99f2-5a01d4354a97",
+      "name": "Alert operators",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "pmNotify00000001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Describe failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe failure": {
+      "main": [
+        [
+          {
+            "node": "Record failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure": {
+      "main": [
+        [
+          {
+            "node": "Alert content",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert content": {
+      "main": [
+        [
+          {
+            "node": "Alert operators",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

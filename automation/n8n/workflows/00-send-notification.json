@@ -1,0 +1,432 @@
+{
+  "id": "pmNotify00000001",
+  "name": "PredMaint - Send notification",
+  "active": true,
+  "nodes": [
+    {
+      "id": "cce90b19-044e-5c27-82dc-98510bce04cf",
+      "name": "Start",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "7760a874-f6c5-5911-9a58-352e1cfb53ce",
+      "name": "Compose message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Build the Telegram (HTML) and e-mail versions of one notification.\nconst input = $input.first().json;\nconst n = input.notification || input;\nconst escape = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst lines = Array.isArray(n.lines) ? n.lines.map(String) : [];\nconst marker = n.severity === 'critical' ? '[CRITICAL] ' : (n.severity === 'warning' ? '[WARNING] ' : '');\nlet telegram = `<b>${escape(marker + n.title)}</b>\\n` + lines.map(escape).join('\\n');\nif (telegram.length > 4000) telegram = telegram.slice(0, 3990) + '\\n...';\nconst html = n.html || (`<h2>${escape(n.title)}</h2><ul>`\n  + lines.map((line) => `<li>${escape(line)}</li>`).join('') + '</ul>'\n  + '<p style=\"color:#666\">Sent by PredMaint automation (n8n).</p>');\nconst env = $env;\nreturn [{ json: {\n  kind: n.kind || 'notification',\n  severity: n.severity || 'info',\n  title: n.title,\n  telegram_text: telegram,\n  email_subject: `[PredMaint] ${marker}${n.title}`.slice(0, 250),\n  email_text: `${n.title}\\n\\n${lines.join('\\n')}\\n\\n-- PredMaint automation`,\n  email_html: html,\n  telegram_enabled: env.NOTIFY_TELEGRAM_ENABLED === 'true' && !!env.TELEGRAM_BOT_TOKEN && !!env.TELEGRAM_CHAT_ID,\n  email_enabled: env.NOTIFY_EMAIL_ENABLED === 'true' && !!env.NOTIFY_EMAIL_TO && !!env.SMTP_HOST,\n} }];\n"
+      }
+    },
+    {
+      "id": "4e218f04-4233-576a-b9b2-b0e48c2bbc19",
+      "name": "Telegram enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "557be79a-c183-5544-9c4d-56cce803980b",
+              "leftValue": "={{ $json.telegram_enabled }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "ca2a8d8b-3576-5e6f-b0ac-c2ef45a4c2f1",
+      "name": "Send Telegram message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.TELEGRAM_API_BASE_URL }}/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: $json.telegram_text, parse_mode: 'HTML', disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "44d2b678-1c99-59b7-89f0-1a03203c3af9",
+      "name": "Telegram sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        80
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ...$('Compose message').first().json, telegram: 'sent' } }];"
+      }
+    },
+    {
+      "id": "d0b81605-6ee8-584c-98c4-0bd11ff10b25",
+      "name": "Telegram failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $input.first().json.error || {};\nreturn [{ json: { ...$('Compose message').first().json, telegram: 'failed', telegram_error: 'telegram: ' + (e.message || 'delivery failed') } }];"
+      }
+    },
+    {
+      "id": "26cb645c-fc91-5d4b-bb0b-07c1987f5353",
+      "name": "Telegram skipped",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        420
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ...$('Compose message').first().json, telegram: 'skipped' } }];"
+      }
+    },
+    {
+      "id": "307a71d7-3d06-5a48-91b2-b8fcc9a4905e",
+      "name": "Email enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c0d48b65-7aba-5b9b-a36f-cc2c467908c6",
+              "leftValue": "={{ $json.email_enabled }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "b21da67c-8561-50e8-98cc-1e3ffc9c1c85",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1320,
+        160
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM }}",
+        "toEmail": "={{ $env.NOTIFY_EMAIL_TO }}",
+        "subject": "={{ $json.email_subject }}",
+        "emailFormat": "both",
+        "text": "={{ $json.email_text }}",
+        "html": "={{ $json.email_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "pmSmtpCredential",
+          "name": "PredMaint SMTP"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "3d8cb0d4-ff30-5d64-bf33-ced24e840fa9",
+      "name": "Email sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        80
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ...$('Email enabled?').first().json, email: 'sent' } }];"
+      }
+    },
+    {
+      "id": "3efd1b9e-02c7-53c3-ad07-9f10b3a898d4",
+      "name": "Email failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $input.first().json.error || {};\nreturn [{ json: { ...$('Email enabled?').first().json, email: 'failed', email_error: 'email: ' + (e.message || 'delivery failed') } }];"
+      }
+    },
+    {
+      "id": "bbace498-f168-5c55-8ce2-65e488133a07",
+      "name": "Email skipped",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        420
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ...$('Email enabled?').first().json, email: 'skipped' } }];"
+      }
+    },
+    {
+      "id": "41fe402f-c736-5b9c-92eb-0ba9a9011aaa",
+      "name": "Delivery result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Report what was delivered. With no channel enabled there is nothing to deliver,\n// which counts as delivered (otherwise events would be redelivered forever).\nconst r = $input.first().json;\nconst enabled = [r.telegram_enabled && 'telegram', r.email_enabled && 'email'].filter(Boolean);\nconst sent = [r.telegram === 'sent' && 'telegram', r.email === 'sent' && 'email'].filter(Boolean);\nreturn [{ json: {\n  kind: r.kind,\n  telegram: r.telegram,\n  email: r.email,\n  delivered: enabled.length === 0 || sent.length > 0,\n  channels_enabled: enabled,\n  channels_sent: sent,\n  errors: [r.telegram_error, r.email_error].filter(Boolean),\n} }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Compose message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose message": {
+      "main": [
+        [
+          {
+            "node": "Telegram enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram enabled?": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram message": {
+      "main": [
+        [
+          {
+            "node": "Telegram sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram sent": {
+      "main": [
+        [
+          {
+            "node": "Email enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram failed": {
+      "main": [
+        [
+          {
+            "node": "Email enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram skipped": {
+      "main": [
+        [
+          {
+            "node": "Email enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email enabled?": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email": {
+      "main": [
+        [
+          {
+            "node": "Email sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email sent": {
+      "main": [
+        [
+          {
+            "node": "Delivery result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email failed": {
+      "main": [
+        [
+          {
+            "node": "Delivery result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email skipped": {
+      "main": [
+        [
+          {
+            "node": "Delivery result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
