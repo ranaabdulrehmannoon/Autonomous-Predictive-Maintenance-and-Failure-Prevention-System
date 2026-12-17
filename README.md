@@ -316,6 +316,7 @@ throughput and resource use with their test conditions:
 | ![Engine](docs/screenshots/machine-engine.png) Engine with RUL history | ![Predictions](docs/screenshots/predictions.png) Failure predictions |
 | ![Anomalies](docs/screenshots/anomalies.png) Anomalies | ![Maintenance](docs/screenshots/maintenance.png) Maintenance tickets |
 | ![Analytics](docs/screenshots/analytics.png) Analytics | ![MLOps](docs/screenshots/mlops.png) MLOps |
+| ![Remaining useful life](docs/screenshots/rul.png) Remaining useful life | ![Settings](docs/screenshots/settings.png) Settings |
 
 Captured from the running Docker stack with simulated machines
 (`frontend/scripts/capture.mjs`).
@@ -338,7 +339,7 @@ Captured from the running Docker stack with simulated machines
   tested, but share its CPU and memory).
 * **Local security posture.** Ports are published on 127.0.0.1 only; MLflow and
   `/metrics` have no authentication of their own; no TLS, SSO or secrets vault.
-  A security review was done for this phase, not a formal audit or
+  The code has had an internal security review, not a formal audit or
   certification.
 * **Development notifications** go to a local mock unless real Telegram/SMTP
   credentials are configured.
